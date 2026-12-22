@@ -19,10 +19,15 @@ finds it.
     python svcsmoke.py URL --rounds 8
     python svcsmoke.py URL --layers 0,3
     python svcsmoke.py URL --layer-resources
+    python svcsmoke.py URL --also count,identify --blank --max-seconds 10
     python svcsmoke.py URL --out report.csv --apply
+    python svcsmoke.py --walk SITE/rest/services --baseline site.json
     python svcsmoke.py --tiers tiers.txt --before app --wait 600
 
-URL is a MapServer, FeatureServer or ImageServer URL. Give one URL per machine
+URL is a MapServer, FeatureServer or ImageServer URL, or a GeocodeServer URL
+with --geocode. --walk reads every folder of a services directory instead. With
+--baseline a layer or service that the saved file has and the server does not
+fails the run, because the layers that are left all pass. Give one URL per machine
 (or per address) that you want sampled. The token, if the service needs one, is
 read from the environment variable SVCSMOKE_TOKEN and is sent in the
 X-Esri-Authorization header, never in a URL. Redirects are never followed.
@@ -123,6 +128,7 @@ TOKEN_ENV = "SVCSMOKE_TOKEN"
 MAP_SERVER = "MapServer"
 FEATURE_SERVER = "FeatureServer"
 IMAGE_SERVER = "ImageServer"
+GEOCODE_SERVER = "GeocodeServer"
 SERVICE_KINDS = (MAP_SERVER, FEATURE_SERVER, IMAGE_SERVER)
 
 # What one probe can come to. OK is the only pass.
@@ -137,6 +143,14 @@ BAD_LAYER = "BAD_LAYER"        # a layer resource that names no layer, or anothe
 NOT_IMAGE = "NOT_IMAGE"        # not an image content type or not image bytes
 SMALL_IMAGE = "SMALL_IMAGE"    # image bytes, fewer than the minimum
 HTTP_STATUS = "HTTP_STATUS"    # evidence in the body, but the status is not 200
+SLOW = "SLOW"                  # the whole reply took longer than --max-seconds
+BLANK = "BLANK"                # an export whose pixels are all the same
+NO_COUNT = "NO_COUNT"          # a count query with no count above zero in it
+NO_RESULTS = "NO_RESULTS"      # an identify reply with no results array
+NO_CANDIDATE = "NO_CANDIDATE"  # a geocode reply with no candidate
+NOT_A_SITE = "NOT_A_SITE"      # --walk read JSON that lists no services
+LOST = "LOST"                  # the baseline has it and the server does not
+NO_BASELINE = "NO_BASELINE"    # the baseline does not name this service
 
 # A target's verdict, and the order in which one run reports them.
 PASS = "PASS"
@@ -347,6 +361,150 @@ def classify_image(ctype, body, min_bytes):
     return OK, ""
 
 
+def classify_also(body, wanted, token=None):
+    """A count, identify or geocode body -> (kind, detail).
+
+    A count and a candidate must be there. Identify at one point can hit
+    nothing on a healthy service, so an empty results array passes it.
+    """
+    doc, failure = parse_json(body)
+    if failure:
+        return failure
+    if "error" in doc:
+        return SERVER_ERROR, error_text(doc, token)
+    if wanted == "count":
+        if _is_int(doc.get("count")) and doc["count"] > 0:
+            return OK, ""
+        return NO_COUNT, "no count above zero"
+    key, kind = (("results", NO_RESULTS) if wanted == "identify"
+                 else ("candidates", NO_CANDIDATE))
+    if not isinstance(doc.get(key), list):
+        return kind, "JSON with no %s array" % key
+    if wanted == "geocode" and not doc[key]:
+        return kind, "no candidate for the --geocode address"
+    return OK, ""
+
+
+def png_is_blank(body):
+    """True when every pixel of a PNG is the same or fully transparent.
+
+    ValueError when the image cannot be decoded here: it is not a PNG, it is
+    interlaced, or its pixel data is damaged. It stops at the first pixel that
+    differs, so a drawn image costs one row or a few.
+    """
+    if not body.startswith(IMAGE_SIGNATURES[0]):
+        raise ValueError("it is not a PNG")
+    at, head, data, clear = 8, None, [], b""
+    while at + 8 <= len(body):
+        size, name = struct.unpack(">I4s", body[at:at + 8])
+        chunk = body[at + 8:at + 8 + size]
+        if name == b"IHDR" and len(chunk) == 13:
+            head = struct.unpack(">IIBBBBB", chunk)
+        elif name == b"tRNS":
+            clear = chunk
+        elif name == b"IDAT":
+            data.append(chunk)
+        at += size + 12
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(head[3]) if head else None
+    if not channels or head[6] or head[2] not in (1, 2, 4, 8, 16) \
+            or not head[0] or not head[1]:
+        raise ValueError("its header is damaged or it is interlaced")
+    width, height, depth, colour = head[:4]
+    stride = (width * channels * depth + 7) // 8
+    size = (stride + 1) * height
+    if size > MAX_BODY:
+        raise ValueError("it is too large to decode")
+    try:
+        raw = zlib.decompressobj().decompress(b"".join(data), size)
+    except zlib.error:
+        raise ValueError("its pixel data is damaged")
+    if len(raw) != size:
+        raise ValueError("its pixel data is cut short")
+    step = max(1, channels * depth // 8)
+    above, seen = bytearray(stride), set()
+    for start in range(0, size, stride + 1):
+        row = _unfilter(raw[start], bytearray(raw[start + 1:start + 1 + stride]),
+                        above, step)
+        if depth < 8:
+            pixels = [(row[i * depth // 8] >> (8 - depth - i * depth % 8))
+                      & ((1 << depth) - 1) for i in range(width)]
+            pixels = set(bytes([p]) for p in pixels)
+        else:
+            pixels = set(bytes(row[i:i + step])
+                         for i in range(0, stride, step))
+        seen.update(_shown(p, colour, depth, clear) for p in pixels)
+        if len(seen) > 1:
+            return False
+        above = row
+    return True
+
+
+def _shown(pixel, colour, depth, clear):
+    """A pixel as the eye sees it: None for any fully transparent one."""
+    if colour in (4, 6):
+        alpha = pixel[-(depth // 8):]
+        return pixel if any(alpha) else None
+    if colour == 3:
+        return None if clear[pixel[0]:pixel[0] + 1] == b"\0" else pixel
+    # Grey and RGB name one transparent colour, in two bytes for each channel.
+    wide = pixel if depth == 16 else b"".join(b"\0" + bytes([b])
+                                              for b in pixel)
+    return None if clear and wide == clear else pixel
+
+
+def _unfilter(method, row, above, step):
+    """Undo one PNG row filter in place, as the PNG specification defines it."""
+    if method > 4:
+        raise ValueError("its pixel data is damaged")
+    for i in range(len(row)) if method else ():
+        left = row[i - step] if i >= step else 0
+        up = above[i]
+        if method == 1:
+            guess = left
+        elif method == 2:
+            guess = up
+        elif method == 3:
+            guess = (left + up) // 2
+        else:
+            corner = above[i - step] if i >= step else 0
+            near = left + up - corner
+            guess = min((left, up, corner), key=lambda v: abs(near - v))
+        row[i] = (row[i] + guess) & 255
+    return row
+
+
+def layers_in(doc):
+    """[(id, name)] of the layers and tables a service root lists."""
+    found = []
+    for key in ("layers", "tables"):
+        entries = doc.get(key)
+        for entry in entries if isinstance(entries, list) else ():
+            if isinstance(entry, dict) and _is_int(entry.get("id")):
+                found.append([entry["id"], str(entry.get("name"))])
+    return found
+
+
+def lost_layers(saved, doc, token=None):
+    """None, or a root failure that names each saved layer the root lacks.
+
+    A layer whose id now carries another name is lost too: every request that
+    was written for that id reads the wrong data.
+    """
+    now = dict(layers_in(doc))
+    lost = []
+    for number, name in saved:
+        if number not in now:
+            lost.append("layer %d '%s' is gone" % (number, name))
+        elif now[number] != name:
+            lost.append("layer %d was '%s' and is '%s'"
+                        % (number, name, now[number]))
+    if not lost:
+        return None
+    text = "%d of %d saved layer(s): %s" % (len(lost), len(saved),
+                                            "; ".join(lost))
+    return LOST, tidy(scrub(text, token), 300), None
+
+
 class Reply(object):
     """One HTTP exchange, or the reason there was none."""
 
@@ -358,24 +516,34 @@ class Reply(object):
         self.detail = detail
 
 
-def judge(service_kind, reply, min_bytes, token, resource_of=None):
+def judge(service_kind, reply, min_bytes, token, resource_of=None, also=None,
+          blank=False):
     """A reply -> (kind, detail, status).
 
     The body must hold the evidence: a feature, or image bytes. Esri says a
     status of 200 means the request was processed and any other status is a
     problem, so a good body under another status fails too. The status alone
     never passes a probe. With resource_of, the reply is a layer resource and
-    must describe that layer.
+    must describe that layer. With also, it answers that operation. With blank,
+    an export must also show more than one colour.
     """
     body = scrub_body(reply.body, token)
     if reply.error:
         kind, detail = reply.error, reply.detail
     elif resource_of is not None:
         kind, detail = classify_layer(body, resource_of, token)
+    elif also:
+        kind, detail = classify_also(body, also, token)
     elif service_kind == IMAGE_SERVER:
         # The content type is quoted in the detail, so scrub it before the cut.
         kind, detail = classify_image(scrub(reply.ctype or "", token), body,
                                       min_bytes)
+        if kind == OK and blank:
+            try:
+                if png_is_blank(reply.body):
+                    kind, detail = BLANK, "every pixel is the same"
+            except ValueError as exc:
+                kind, detail = NOT_IMAGE, "cannot look for a blank: %s" % exc
     else:
         kind, detail = classify_features(body, token)
     if kind == OK and reply.status != 200:
@@ -409,8 +577,10 @@ class Target(object):
         self.tier = tier
 
 
-def check_target(url, token):
+def check_target(url, token, kinds=SERVICE_KINDS):
     """A service URL -> (url without a trailing slash, kind). ValueError if unusable.
+
+    With no kinds it is the services directory that --walk reads.
 
     Refuses anything that would put a credential where it can leak: a user
     name or password in the URL, a query string, or a token sent over plain
@@ -442,9 +612,8 @@ def check_target(url, token):
         # urllib quotes the port text, which may be a secret typed here.
         raise ValueError("the port in a URL must be a number from 0 to 65535")
     kind = parts.path.rstrip("/").rsplit("/", 1)[-1]
-    if kind not in SERVICE_KINDS:
-        raise ValueError("%s does not end in %s" % (shown,
-                                                    ", ".join(SERVICE_KINDS)))
+    if kinds and kind not in kinds:
+        raise ValueError("%s does not end in %s" % (shown, ", ".join(kinds)))
     if token and parts.scheme == "http" and parts.hostname not in LOOPBACK:
         raise ValueError("%s is plain http and %s is set. The token would "
                          "cross the network in the clear" % (shown, TOKEN_ENV))
@@ -459,13 +628,17 @@ class Probe(object):
     """
 
     def __init__(self, name, layer=None, bbox=None, wkid=None,
-                 endpoint="exportImage", resource=False):
+                 endpoint="exportImage", resource=False, also=None,
+                 text=None, blank=False):
         self.name = name
         self.layer = layer
         self.resource = resource
         self.bbox = bbox
         self.wkid = wkid
         self.endpoint = endpoint
+        self.also = also    # count, identify or geocode
+        self.text = text    # (parameter name, address) for geocode
+        self.blank = blank  # ask for a PNG and fail one flat colour
 
 
 def pick_layers(doc, wanted):
@@ -576,7 +749,37 @@ def described_only(doc):
                and e["type"].strip().lower() != "feature layer")
 
 
-def build_plan(service_kind, doc, wanted, resources=False):
+def geocode_plan(doc, address):
+    """(probes, reason) for a locator: one address, in its single-line field."""
+    field = doc.get("singleLineAddressField")
+    name = field.get("name") if isinstance(field, dict) else None
+    if not isinstance(name, str) or not name:
+        return [], "the locator root names no singleLineAddressField"
+    return [Probe("geocode", also="geocode", text=(name, address))], ""
+
+
+def add_operations(plan, doc, also, blank):
+    """Add the --also probes to a plan, and mark the view --blank looks at.
+
+    A count goes to each layer the plan queries. Identify is one request at
+    the centre of the map. Only the overview is held to --blank, because the
+    detail view of a healthy service can fall where nothing is drawn.
+    """
+    plan = list(plan)
+    if "count" in also:
+        plan += [Probe(p.name + " count", layer=p.layer, also="count")
+                 for p in plan if p.layer is not None and not p.resource]
+    if "identify" in also:
+        views = views_from_root(doc, "identify")[0]
+        if views:
+            views[0].name, views[0].also = "identify", "identify"
+            plan.append(views[0])
+    for probe in plan:
+        probe.blank = blank and probe.name == "view overview"
+    return plan
+
+
+def build_plan(service_kind, doc, wanted, resources=False, skipped=()):
     """(probes, reason). An empty plan carries the reason nothing can be probed.
 
     A layer resource probe asks for the layer's own description. A map
@@ -587,7 +790,7 @@ def build_plan(service_kind, doc, wanted, resources=False):
     """
     if service_kind == IMAGE_SERVER:
         return views_from_root(doc)
-    ids = pick_layers(doc, wanted)
+    ids = [i for i in pick_layers(doc, wanted) if i not in skipped]
     by_resource = described_only(doc)
     # A map service whose layers cannot all be queried is also exported, or a
     # description alone would pass it. With no extent to draw there is nothing
@@ -621,6 +824,22 @@ def probe_url(base, probe, nonce=None):
     if probe.resource:
         url = "%s/%d" % (base, probe.layer)
         params = [("f", "json")]
+    elif probe.also == "count":
+        url = "%s/%d/query" % (base, probe.layer)
+        params = [("where", "1=1"), ("returnCountOnly", "true"), ("f", "json")]
+    elif probe.also == "geocode":
+        url = base + "/findAddressCandidates"
+        params = [probe.text, ("maxLocations", "1"), ("f", "json")]
+    elif probe.also == "identify":
+        url = base + "/identify"
+        box = probe.bbox
+        params = [("geometry", "%.6f,%.6f" % ((box[0] + box[2]) / 2.0,
+                                              (box[1] + box[3]) / 2.0)),
+                  ("geometryType", "esriGeometryPoint"),
+                  ("sr", str(probe.wkid)), ("layers", "all"),
+                  ("tolerance", "5"), ("mapExtent", "%.6f,%.6f,%.6f,%.6f" % box),
+                  ("imageDisplay", "%d,%d,96" % (IMAGE_SIDE, IMAGE_SIDE)),
+                  ("returnGeometry", "false"), ("f", "json")]
     elif probe.layer is not None:
         url = "%s/%d/query" % (base, probe.layer)
         params = [("where", "1=1"), ("outFields", "*"),
@@ -629,7 +848,8 @@ def probe_url(base, probe, nonce=None):
     else:
         url = base + "/" + probe.endpoint
         # jpgpng is an exportImage format. Export Map has png.
-        fmt = "jpgpng" if probe.endpoint == "exportImage" else "png"
+        fmt = "jpgpng" if (probe.endpoint == "exportImage"
+                           and not probe.blank) else "png"
         params = [("bbox", "%.6f,%.6f,%.6f,%.6f" % probe.bbox),
                   ("bboxSR", str(probe.wkid)), ("imageSR", str(probe.wkid)),
                   ("size", "%d,%d" % (IMAGE_SIDE, IMAGE_SIDE)),
@@ -663,6 +883,8 @@ class TargetResult(object):
 
     def __init__(self, target):
         self.target = target
+        self.unmet = []       # what --also or --blank asked for and got no probe
+        self.layers = []      # what --save-baseline writes for this service
         self.root = None      # (kind, detail, status) when the root failed
         self.reason = ""      # why nothing could be probed
         self.plan = []
@@ -779,6 +1001,10 @@ def describe(results, context):
                 result.root[0], result.root[1], status_note(result.root[2], result.root[0])))
         elif not result.plan:
             lines.append("     nothing probed: %s" % result.reason)
+        if result.unmet:
+            lines.append("     NOT PROBED: %s. This service lists no layer to "
+                         "query, no Map capability or no extent for it."
+                         % ", ".join(result.unmet))
         for stat in result.stats:
             if stat.failed:
                 kinds = ", ".join("%s x%d" % (k, v)
@@ -792,8 +1018,8 @@ def describe(results, context):
     verdicts = [r.verdict for r in results]
     if FAIL in verdicts:
         lines.append("VERDICT: FAILED. %d target(s) returned no feature, no "
-                     "image or an invalid layer on at least one request. They "
-                     "are not healthy, whatever their state says." % verdicts.count(FAIL))
+                     "image or an invalid layer on at least one request, or "
+                     "lost a layer. They are not healthy, whatever their state says." % verdicts.count(FAIL))
     elif NOTHING in verdicts or not results:
         lines.append("VERDICT: NOTHING PROBED. At least one target had no "
                      "layer or view to ask, so a clean exit would mean "
@@ -842,6 +1068,10 @@ def report_rows(results):
             else:
                 row["first_failure"] = result.reason
             rows.append(row)
+        elif result.root:
+            rows.append(dict(base, probe="root", requests=result.requests,
+                             failed=1, kinds=result.root[0],
+                             first_failure=result.root[1]))
         for stat in result.stats:
             rows.append(dict(
                 base, probe=stat.name, requests=stat.requests,
@@ -869,7 +1099,25 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
     http_error_308 = http_error_302
 
 
-def _reply(resp, max_body):
+def _read_body(resp, limit, deadline):
+    """Up to `limit` bytes, or None when the deadline passes first. The socket
+    timeout covers one read only, so a server that trickles outlasts it."""
+    if deadline is None:
+        return resp.read(limit)
+    pieces, size = [], 0
+    while size < limit:
+        # read1 returns what has arrived, so the clock is checked each time.
+        piece = resp.read1(min(65536, limit - size))
+        if time.monotonic() > deadline:
+            return None
+        if not piece:
+            break
+        pieces.append(piece)
+        size += len(piece)
+    return b"".join(pieces)
+
+
+def _reply(resp, max_body, deadline=None, max_seconds=None):
     """Read one response into a Reply. Never follows, never trusts the status."""
     status = resp.getcode()
     ctype = resp.headers.get("Content-Type", "")
@@ -881,7 +1129,10 @@ def _reply(resp, max_body):
         except ValueError:
             place = "an unreadable address"
         return Reply(status, ctype, b"", REDIRECT, "redirected to " + place)
-    body = resp.read(max_body + 1)
+    body = _read_body(resp, max_body + 1, deadline)
+    if body is None:
+        return Reply(status, ctype, b"", SLOW,
+                     "over %g second(s) for the whole reply" % max_seconds)
     if len(body) > max_body:
         return Reply(status, ctype, b"", TOO_LARGE,
                      "body over %d bytes" % max_body)
@@ -893,7 +1144,7 @@ def _reply(resp, max_body):
     return Reply(status, ctype, body)
 
 
-def make_fetcher(token, timeout, max_body=MAX_BODY):
+def make_fetcher(token, timeout, max_body=MAX_BODY, max_seconds=None):
     """fetch(url) -> Reply. One GET; any failure becomes a Reply, not a raise.
 
     No proxy is used, so the token header goes only to the host named. The
@@ -908,12 +1159,13 @@ def make_fetcher(token, timeout, max_body=MAX_BODY):
 
     def exchange(url):
         request = urllib.request.Request(url, headers=headers)
+        deadline = time.monotonic() + max_seconds if max_seconds else None
         try:
             resp = opener.open(request, timeout=timeout)
         except urllib.error.HTTPError as exc:
             resp = exc
         with contextlib.closing(resp):
-            return _reply(resp, max_body)
+            return _reply(resp, max_body, deadline, max_seconds)
 
     def fetch(url):
         try:
@@ -951,10 +1203,10 @@ def root_url_for(base, bust, run, label):
 
 
 def sample_target(result, rounds, fetch, bust, min_bytes, token, stop_on_fail,
-                  run=""):
+                  run="", saved=None):
     """Ask every probe once per round. The service root is asked again at the
     start of every round after the first, because a pool instance can serve a
-    bad root and good layers. With stop_on_fail, end the round a failure
+    bad root and good layers, or a root that lacks a layer `saved` has. With stop_on_fail, end the round a failure
     appears in, because a gate that is already closed gains nothing from
     hammering a tier that is coming back up."""
     base = result.target.url
@@ -963,7 +1215,9 @@ def sample_target(result, rounds, fetch, bust, min_bytes, token, stop_on_fail,
         if number:
             reply = fetch(root_url_for(base, bust, run, "root%d" % number))
             result.requests += 1
-            failure = judge_root(reply, token)[1]
+            doc, failure = judge_root(reply, token)
+            if not failure and saved:
+                failure = lost_layers(saved, doc, token)
             if failure and result.root is None:
                 result.root = failure
         for probe, stat in zip(result.plan, result.stats):
@@ -971,12 +1225,14 @@ def sample_target(result, rounds, fetch, bust, min_bytes, token, stop_on_fail,
                                   make_nonce(run, number) if bust else None))
             result.requests += 1
             # A view is judged on image bytes, whatever the service kind.
-            kind = IMAGE_SERVER if probe.layer is None else result.target.kind
+            kind = (IMAGE_SERVER if probe.layer is None and not probe.also
+                    else result.target.kind)
             # A map export of a sparse view is a valid blank image, so only an
             # image service is held to the byte minimum.
             floor = min_bytes if result.target.kind == IMAGE_SERVER else 0
             stat.add(judge(kind, reply, floor, token,
-                           probe.layer if probe.resource else None))
+                           probe.layer if probe.resource else None,
+                           probe.also, probe.blank))
         if stop_on_fail and (result.root or any(s.failed for s in result.stats)):
             break
 
@@ -987,6 +1243,8 @@ def survey(targets, options, fetch, stop_on_fail=False):
     Raises ValueError when the plan is over the budget, before any sampling.
     """
     results = []
+    baseline = options.get("baseline")
+    skips = options.get("skip", ())
     run = options.get("run", "")
     for target in targets:
         result = TargetResult(target)
@@ -995,14 +1253,40 @@ def survey(targets, options, fetch, stop_on_fail=False):
         doc, failure = judge_root(reply, options["token"])
         if failure:
             result.root = failure
+        elif target.kind == GEOCODE_SERVER:
+            result.plan, result.reason = geocode_plan(doc, options["geocode"])
         else:
             result.plan, result.reason = build_plan(
                 target.kind, doc, options["layers"],
-                options.get("resources", False))
+                options.get("resources", False),
+                [i for i, _ in layers_in(doc)
+                 if names_one("%s/%d" % (target.url, i), skips)])
+            if result.plan:
+                also = options.get("also", ())
+                result.plan = add_operations(
+                    result.plan, doc,
+                    also if target.kind == MAP_SERVER else
+                    [a for a in also if a != "identify"],
+                    options.get("blank", False))
+                if target.kind == MAP_SERVER:
+                    have = [p.also for p in result.plan]
+                    result.unmet = [a for a in also if a not in have]
+                    if options.get("blank") and not any(p.blank for p in
+                                                        result.plan):
+                        result.unmet.append("blank")
+        if not failure:
+            result.layers = layers_in(doc)
+            if baseline is not None:
+                if target.url not in baseline:
+                    result.root = (NO_BASELINE, "the baseline does not name "
+                                   "this service. Save it again to add it", None)
+                else:
+                    result.root = lost_layers(baseline[target.url], doc,
+                                              options["token"])
         results.append(result)
     planned = sum(len(r.plan) * options["rounds"] for r in results)
-    sent = sum(r.requests + (options["rounds"] - 1 if r.plan else 0)
-               for r in results)
+    sent = options.get("walked", 0) + sum(
+        r.requests + (options["rounds"] - 1 if r.plan else 0) for r in results)
     if planned + sent > options["max_requests"]:
         raise ValueError(
             "the plan is %d request(s) (%d probe(s) over %d round(s), plus "
@@ -1014,10 +1298,98 @@ def survey(targets, options, fetch, stop_on_fail=False):
         if result.plan:
             sample_target(result, options["rounds"], fetch, options["bust"],
                           options["min_bytes"], options["token"], stop_on_fail,
-                          run)
+                          run, (baseline or {}).get(result.target.url))
         result.verdict = target_verdict(result, options["rounds"],
                                         options["needed"])
     return results
+
+
+def names_one(url, skips):
+    """True when a --skip value is the end of this service or layer URL."""
+    return any(url.lower().endswith("/" + s.strip("/").lower()) for s in skips)
+
+
+def walk(base, fetch, bust, token, run=""):
+    """Read a services directory and its folders.
+
+    Returns (services, failures, requests). services is [(url, kind)] for every
+    service listed, of any kind. A folder that cannot be read is a failure and
+    not a folder with nothing in it. ArcGIS Server has one level of folders.
+    """
+    services, failures, sent = [], [], 0
+    pending = [base]
+    while pending:
+        url = pending.pop(0)
+        reply = fetch(root_url_for(url, bust, run, "walk%d" % sent))
+        sent += 1
+        doc, failure = judge_root(reply, token)
+        if not failure and not isinstance(doc.get("services"), list):
+            failure = (NOT_A_SITE, "JSON with no services array", reply.status)
+        if failure:
+            result = TargetResult(Target(url, None))
+            result.root, result.requests, result.verdict = failure, 1, FAIL
+            failures.append(result)
+            continue
+        if url == base:
+            folders = doc.get("folders")
+            pending += [base + "/" + urllib.parse.quote(f) for f in
+                        (folders if isinstance(folders, list) else ())
+                        if isinstance(f, str) and f]
+        for entry in doc["services"]:
+            name = entry.get("name") if isinstance(entry, dict) else None
+            kind = entry.get("type") if isinstance(entry, dict) else None
+            if not isinstance(name, str) or not isinstance(kind, str):
+                continue
+            # A service in a folder is listed as Folder/Name.
+            found = "%s/%s/%s" % (url, urllib.parse.quote(name.split("/")[-1]),
+                                  urllib.parse.quote(kind))
+            if (found, kind) not in services:
+                services.append((found, kind))
+    return services, failures, sent
+
+
+def lost_services(baseline, base, services):
+    """A failed result for each saved service under `base` that is not listed."""
+    listed = set(url for url, _ in services)
+    lost = []
+    for url in sorted(baseline):
+        if url.startswith(base + "/") and url not in listed:
+            result = TargetResult(Target(url, None))
+            result.root = (LOST, "the baseline has this service and the site "
+                           "does not list it", None)
+            result.verdict = FAIL
+            lost.append(result)
+    return lost
+
+
+def read_baseline(path):
+    """The saved {service url: [[layer id, name]]}. ValueError if it is not one."""
+    try:
+        doc = json.loads(read_text(path))
+        services = doc["services"]
+        for layers in services.values():
+            for number, name in layers:
+                if not _is_int(number) or not isinstance(name, str):
+                    raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError("%s is not a baseline that --save-baseline wrote"
+                         % path)
+    return services
+
+
+def write_baseline(path, results):
+    """Save the layers of every service, whole or not at all."""
+    text = json.dumps({"services": dict((r.target.url, r.layers)
+                                        for r in results)},
+                      indent=1, sort_keys=True)
+    staged = path + ".new"
+    try:
+        with open(staged, "w", encoding="utf-8") as handle:
+            handle.write(text + "\n")
+        os.replace(staged, path)
+    finally:
+        if os.path.exists(staged):
+            os.remove(staged)
 
 
 def read_text(path):
@@ -3003,6 +3375,8 @@ def _assertions(tmp, passed, failed, stubs):
               "%s text that holds the token is scrubbed before it is "
               "printed  <-- pinned defect" % crash.__name__)
 
+    _site_assertions(check, raises, serve, run, tmp)
+
     quiet = sys.stdout
     sys.stdout = io.StringIO()
     mark = len(failed)
@@ -3056,6 +3430,369 @@ def _assertions(tmp, passed, failed, stubs):
           "importing the module prints nothing and exposes the core")
 
     return summary(passed[0], failed)
+
+
+def _png(rows, colour, depth=8, method=0, clear=None, interlace=0):
+    """A PNG from rows of raw bytes. With a method, each row is filtered."""
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[colour]
+    step = max(1, channels * depth // 8)
+
+    def chunk(name, data):
+        return (struct.pack(">I", len(data)) + name + data
+                + struct.pack(">I", zlib.crc32(name + data) & 0xffffffff))
+
+    raw, above = b"", bytes(len(rows[0]))
+    for row in rows:
+        out = bytearray()
+        for i, value in enumerate(row):
+            left = row[i - step] if i >= step else 0
+            corner = above[i - step] if i >= step else 0
+            near = left + above[i] - corner
+            guess = (0, left, above[i], (left + above[i]) // 2,
+                     min((left, above[i], corner),
+                         key=lambda v: abs(near - v)))[method]
+            out.append((value - guess) & 255)
+        raw += bytes([method]) + bytes(out)
+        above = row
+    width = len(rows[0]) * 8 // (channels * depth)
+    head = struct.pack(">IIBBBBB", width, len(rows), depth, colour, 0, 0,
+                       interlace)
+    return (IMAGE_SIGNATURES[0] + chunk(b"IHDR", head)
+            + (chunk(b"tRNS", clear) if clear else b"")
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def _site_assertions(check, raises, serve, run, tmp):
+    """Baseline, folder walk, blank test, time limit and the other operations."""
+    white = _png([b"\xff" * 12] * 4, 2)
+    drawn = _png([b"\xff" * 12] * 3 + [b"\xff" * 11 + b"\0"], 2)
+
+    # ---- is this export blank
+    check(png_is_blank(white) and not png_is_blank(drawn),
+          "a white PNG is blank and one with a single other pixel is not"
+          "  <-- pinned defect")
+    flat = [bytes([9, 8, 7] * 5)] * 5
+    # Few values, so the ties that filter 4 must break in order do occur.
+    rng = random.Random(5)
+    mixed = [bytes(rng.randrange(4) for _ in range(15)) for _ in range(5)]
+    check(all(png_is_blank(_png(flat, 2, method=m)) for m in range(5)),
+          "a flat image is blank under each of the five PNG row filters"
+          "  <-- pinned defect")
+    late = flat[:4] + [bytes([9, 8, 7] * 4 + [9, 8, 6])]
+    check(not any(png_is_blank(_png(rows, 2, method=m)) for m in range(5)
+                  for rows in (mixed, late)),
+          "and a drawn image is not blank under any of them")
+    for m in range(5):
+        raw, above, same = zlib.decompress(_png(mixed, 2, method=m)[41:-16]), \
+            bytes(15), True
+        for y in range(5):
+            above = _unfilter(m, bytearray(raw[y * 16 + 1:y * 16 + 16]), above, 3)
+            same = same and bytes(above) == mixed[y]
+        check(same, "row filter %d gives back the pixels that went in" % m)
+    check(png_is_blank(_png([bytes([1, 2, 3, 0, 9, 9, 9, 0])] * 2, 6))
+          and not png_is_blank(_png([bytes([1, 2, 3, 0, 1, 2, 3, 9])], 6)),
+          "pixels that are all fully transparent are blank whatever colour "
+          "they hold  <-- pinned defect")
+    check(png_is_blank(_png([bytes([1, 0, 2, 0])], 4)),
+          "grey pixels with zero alpha are blank too")
+    check(png_is_blank(_png([bytes([0, 1])], 3, clear=b"\0\0"))
+          and not png_is_blank(_png([bytes([0, 1])], 3, clear=b"\0"))
+          and not png_is_blank(_png([bytes([0, 1])], 3)),
+          "a palette image is blank when each colour it uses is transparent")
+    check(png_is_blank(_png([b"\x55"], 3, depth=2))
+          and not png_is_blank(_png([b"\x56"], 3, depth=2)),
+          "pixels packed four to a byte are told apart")
+    check(png_is_blank(_png([bytes([5, 5])], 0, clear=b"\0\5"))
+          and png_is_blank(_png([bytes([1, 5, 1, 5])], 0, depth=16,
+                                clear=b"\1\5")),
+          "a grey transparent colour is read in 8 and 16 bits")
+    for body, what in (
+            (b"\xff\xd8\xff\xe0" + b"\0" * 90, "a JPEG"),
+            (_png([b"\xff" * 3], 2, interlace=1), "an interlaced PNG"),
+            (white[:46], "a PNG cut inside its pixel data"),
+            (white[:8], "a PNG with no header"),
+            (white.replace(b"IDAT", b"IDAX"), "a PNG with no pixel data"),
+            (IMAGE_SIGNATURES[0] + struct.pack(">I4sIIBBBBB", 13, b"IHDR",
+                                               90000, 90000, 8, 2, 0, 0, 0),
+             "a PNG too large to decode")):
+        raises(lambda b=body: png_is_blank(b),
+               "%s cannot be called blank or drawn" % what)
+    head = white[:33]
+    junk = zlib.compress(b"\7\0\0\0" * 4)
+    raises(lambda: png_is_blank(_png([b"\0" * 3], 2)[:33] + struct.pack(
+        ">I4s", len(junk), b"IDAT") + zlib.compress(b"\7\0\0\0")
+        + b"\0" * 20), "a PNG with an unknown row filter is refused")
+    raises(lambda: png_is_blank(head + struct.pack(">I4s", 4, b"IDAT")
+                                + b"junk" + b"\0" * 4),
+           "a PNG whose pixel data is not compressed data is refused")
+
+    # ---- a site whose answers the test changes
+    extent = {"xmin": 0, "ymin": 0, "xmax": 100, "ymax": 100,
+              "spatialReference": {"wkid": 3857}}
+    layers = [{"id": 0, "name": "Parcels", "type": "Feature Layer"},
+              {"id": 1, "name": "Hydrants", "type": "Feature Layer"}]
+    state = {}
+
+    def fresh():
+        state.clear()
+        state.update(
+            root={"folders": ["Water Works"],
+                  "services": [{"name": "Base", "type": "MapServer"},
+                               {"name": "Tools", "type": "GPServer"}, 7,
+                               {"name": "Base", "type": "MapServer"},
+                               {"name": 7, "type": "MapServer"}]},
+            folder={"folders": [], "services": [
+                {"name": "Water Works/Mains", "type": "FeatureServer"},
+                {"name": "Water Works/Find", "type": "GeocodeServer"}]},
+            layers=layers, image=drawn, capabilities="Map,Query,Data",
+            count={"count": 3}, identify={"results": []}, slow=0, extent=extent,
+            candidates={"candidates": [{"address": "1 Main St"}]},
+            locator={"singleLineAddressField": {"name": "SingleLine"}},
+            later=None, roots=0)
+
+    def script(path, params, headers):
+        doc = None
+        if path.endswith("/services"):
+            doc = state["root"]
+        elif path.endswith("/Water%20Works"):
+            doc = state["folder"]
+        elif path.endswith("/GeocodeServer"):
+            doc = state["locator"]
+        elif path.endswith("/findAddressCandidates"):
+            doc = (state["candidates"] if params.get("SingleLine")
+                   else {"error": {"code": 400, "message": "no address"}})
+        elif path.endswith("/export"):
+            return {"body": state["image"], "ctype": "image/png",
+                    "delay": state["slow"]}
+        elif path.endswith("/identify"):
+            doc = (state["identify"] if params["geometry"] ==
+                   "50.000000,50.000000" else {"error": {"code": 400}})
+        elif path.endswith("/query"):
+            doc = (state["count"] if params.get("returnCountOnly") == "true"
+                   else {"features": [{"attributes": {"OBJECTID": 1}}]})
+        else:
+            state["roots"] += 1
+            shown = state["layers"]
+            if state["later"] is not None and state["roots"] > 1:
+                shown = state["later"]
+            doc = {"layers": shown, "extent": state["extent"],
+                   "tables": [{"id": 9, "name": "Log"}, {"name": "no id"}],
+                   "capabilities": state["capabilities"]}
+        return {"body": json.dumps(doc).encode()}
+
+    stub = serve(script)
+    site = stub.url("/arcgis/rest/services")
+    base = site + "/Base/MapServer"
+    saved = os.path.join(tmp, "site.json")
+    quick = ["--rounds", "1", "--max-miss", "0.76"]
+
+    def go(*argv, **changes):
+        fresh()
+        state.update(changes)
+        return run(list(argv) + quick)
+
+    # ---- the baseline
+    code, out, err = go(base, "--baseline", saved, "--save-baseline")
+    check(code == 0 and "check only" in out and not os.path.exists(saved),
+          "--save-baseline without --apply writes nothing")
+    code, out, err = go(base, "--baseline", saved, "--save-baseline",
+                        "--apply", layers=[])
+    check(code == 4 and "was not saved" in out and not os.path.exists(saved),
+          "a run that did not pass is not saved as the baseline"
+          "  <-- pinned defect")
+    code, out, err = go(base, "--baseline", saved, "--save-baseline", "--apply")
+    check(code == 0 and "saved 1 service(s) and 3 layer(s)" in out
+          and read_baseline(saved) == {base: [[0, "Parcels"], [1, "Hydrants"],
+                                              [9, "Log"]]}
+          and not os.path.exists(saved + ".new"),
+          "the saved baseline holds every layer and table by id and name")
+    code, out, err = go(base, "--baseline", saved)
+    check(code == 0 and "PASS" in out, "an unchanged service passes against it")
+    check(go(base, layers=layers[:1])[0] == 0,
+          "with no baseline a service that lost a layer passes")
+    code, out, err = go(base, "--baseline", saved, layers=layers[:1])
+    check(code == 1 and "layer 1 'Hydrants' is gone" in out
+          and "1 of 3 saved layer(s)" in out,
+          "with one it fails and names the layer  <-- pinned defect")
+    code, out, err = go(base, "--baseline", saved, layers=[
+        layers[0], {"id": 1, "name": "Valves"}])
+    check(code == 1 and "layer 1 was 'Hydrants' and is 'Valves'" in out,
+          "a layer id that now holds another layer fails  <-- pinned defect")
+    code, out, err = go(base, "--baseline", saved, layers=layers + [
+        {"id": 2, "name": "New"}])
+    check(code == 0, "a layer that was added is not a loss")
+    fresh()
+    state["later"] = layers[:1]
+    code, out, err = run([base, "--baseline", saved, "--rounds", "2",
+                          "--max-miss", "0.76"])
+    check(code == 1 and "is gone" in out,
+          "a layer missing from only some instances is caught on a later "
+          "round  <-- pinned defect")
+    report = os.path.join(tmp, "lost.csv")
+    code, out, err = go(base, "--baseline", saved, "--out", report, "--apply",
+                        layers=layers[:1])
+    check(code == 1 and "root,1,1,LOST" not in out
+          and ",root," in read_text(report) and "LOST" in read_text(report),
+          "the report file names the lost layer beside the passing probes"
+          "  <-- pinned defect")
+    code, out, err = go(site + "/Other/MapServer", "--baseline", saved)
+    check(code == 1 and "NO_BASELINE" in out,
+          "a service the baseline does not name cannot pass against it"
+          "  <-- pinned defect")
+    for text in ("{", "[]", '{"services": {"u": [["0", "x"]]}}',
+                 '{"services": {"u": [[0, 1]]}}', '{"services": [1]}',
+                 '{"services": {"u": [1]}}'):
+        bad = os.path.join(tmp, "bad.json")
+        with open(bad, "w") as handle:
+            handle.write(text)
+        code, out, err = go(base, "--baseline", bad)
+        check(code == 64 and "is not a baseline" in err,
+              "a baseline that holds %s is refused" % text)
+    code, out, err = go(base, "--baseline", os.path.join(tmp, "none.json"))
+    check(code == 2, "a baseline that does not exist exits 2")
+    code, out, err = go(base, "--baseline", os.path.join(tmp, "no", "x.json"),
+                        "--save-baseline", "--apply")
+    check(code == 2 and "could not save" in err and "VERDICT: PASS" in out,
+          "a baseline that cannot be written exits 2 after the report")
+    folder = os.path.join(tmp, "folder")
+    os.mkdir(folder)
+    code, out, err = go(base, "--baseline", folder, "--save-baseline",
+                        "--apply")
+    check(code == 2 and not os.path.exists(folder + ".new"),
+          "and leaves no half-written file beside it")
+
+    # ---- the folder walk
+    find = ["--geocode", "1 Main St"]
+    code, out, err = go("--walk", site)
+    check(code == 0 and "walk: 4 service(s) listed, kinds not probed: "
+          "GPServer, GeocodeServer" in out
+          and "Water%20Works/Mains/FeatureServer" in out,
+          "--walk probes the services of every folder and names the kinds it "
+          "left out  <-- pinned defect")
+    code, out, err = go("--walk", site, "--baseline", saved, "--save-baseline",
+                        "--apply", *find)
+    check(code == 0 and len(read_baseline(saved)) == 3,
+          "a walk saves every service it probed")
+    code, out, err = go("--walk", site, "--baseline", saved)
+    check(code == 0, "a service listed but not probed this time is not lost")
+    fresh()
+    state["folder"]["services"] = []
+    code, out, err = run(["--walk", site, "--baseline", saved] + quick)
+    check(code == 1 and out.count("does not list it") == 2,
+          "a saved service that the site no longer lists fails"
+          "  <-- pinned defect")
+    code, out, err = go("--walk", site, "--baseline", saved,
+                        folder={"error": {"code": 500, "message": "x"}})
+    check(code == 1 and "SERVER_ERROR" in out and "does not list it" not in out,
+          "a folder that cannot be read fails, and its services are not called "
+          "lost  <-- pinned defect")
+    code, out, err = go("--walk", site, root={"folders": None})
+    check(code == 1 and "NOT_A_SITE" in out,
+          "a page that lists no services is not a site with none")
+    code, out, err = go("--walk", site, root={"folders": None, "services": []})
+    check(code == 4, "a site with no service exits 4, never 0")
+    code, out, err = go("--walk", site, "--max-requests", "9")
+    check(code == 64 and "the plan is 10 request(s)" in err,
+          "the two requests of the walk count toward the limit")
+    fresh()
+    code, out, err = run([base, "--skip", "base/mapserver/1", "--baseline",
+                          saved] + quick)
+    asked = [p for p, _, _ in stub.requests[-5:]]
+    check(code == 0 and base[len(stub.url("")):] + "/0/query" in asked
+          and not any("/1/query" in p for p in asked),
+          "--skip leaves out one layer by the end of its URL")
+    code, out, err = go("--walk", site, "--skip", "Water%20Works/Mains/FeatureServer")
+    check(code == 0 and "Mains" not in out, "and a whole service")
+    code, out, err = go(base, "--skip", "ase/MapServer")
+    check(code == 0 and "MapServer  " in out,
+          "a --skip that ends inside a name matches nothing")
+
+    # ---- count, identify, geocode
+    code, out, err = go(base, "--also", "count, identify")
+    check(code == 0 and "7 probe(s)" in out,
+          "--also adds a count for each layer and one identify")
+    check(go(base, count={"error": {"code": 500, "message": "x"}})[0] == 0,
+          "without --also a service whose counts all fail passes")
+    for name, change in (("count", {"error": {"code": 500, "message": "x"}}),
+                         ("count", {"count": 0}), ("count", {"count": True}),
+                         ("identify", {"error": {"code": 500, "message": "x"}}),
+                         ("identify", {})):
+        code, out, err = go(base, "--also", name, **{name: change})
+        check(code == 1, "%s that answers %s fails  <-- pinned defect"
+              % (name, json.dumps(change)))
+    check(classify_also(b"<html>", "count")[0] == NOT_JSON,
+          "a page is not a count")
+    code, out, err = go(site + "/Water%20Works/Mains/FeatureServer", "--also",
+                        "identify")
+    check(code == 0 and "3 probe(s)" not in out and "NOT PROBED" not in out,
+          "identify is not asked of a feature service")
+    code, out, err = go(base, "--also", "identify", "--blank", extent=None)
+    check(code == 0 and "NOT PROBED: identify, blank." in out,
+          "an operation that could not be asked is named  <-- pinned defect")
+    locator = site + "/Water%20Works/Find/GeocodeServer"
+    check(go(locator)[0] == 64, "a locator needs --geocode")
+    check(go(locator, *find)[0] == 0, "an address with a candidate passes")
+    for change in ({"candidates": []}, {}, {"error": {"code": 500}}):
+        check(go(locator, *find, candidates=change)[0] == 1,
+              "a locator that answers %s fails  <-- pinned defect"
+              % json.dumps(change))
+    code, out, err = go(locator, *find, locator={})
+    check(code == 4 and "singleLineAddressField" in out,
+          "a locator with no single-line field cannot be probed")
+
+    # ---- blank and slow
+    check(go(base, image=white)[0] == 0,
+          "without --blank a map that draws nothing passes")
+    code, out, err = go(base, "--blank", image=white)
+    check(code == 1 and "view overview: 1 of 1 failed" in out and "BLANK" in out
+          and "view detail" not in out,
+          "with it the overview fails and the detail view does not"
+          "  <-- pinned defect")
+    check(go(base, "--blank")[0] == 0, "a drawn map passes --blank")
+    code, out, err = go(base, "--blank", image=white[:46])
+    check(code == 1 and "cannot look for a blank" in out,
+          "an image that cannot be decoded fails --blank")
+    check(all("format=png&" in probe_url("u", Probe(
+        "v", bbox=(0, 0, 1, 1), wkid=1, blank=b)) for b in (True,))
+        and "format=jpgpng" in probe_url("u", Probe("v", bbox=(0, 0, 1, 1),
+                                                    wkid=1)),
+          "an image service is asked for a PNG only when --blank must read it")
+    check(go(base, slow=0.3)[0] == 0, "with no limit a slow reply passes")
+    code, out, err = go(base, "--max-seconds", "0.15", slow=0.3)
+    check(code == 1 and "SLOW" in out and "view overview" in out,
+          "a reply over --max-seconds fails  <-- pinned defect")
+
+    class Trickle(object):
+        """A reply that never leaves a read waiting long enough to time out."""
+        headers = {}
+
+        def getcode(self):
+            return 200
+
+        def read1(self, size):
+            time.sleep(0.02)
+            return b"x"
+
+    began = time.monotonic()
+    reply = _reply(Trickle(), MAX_BODY, began + 0.1, 0.1)
+    check(reply.error == SLOW and time.monotonic() - began < 5,
+          "a server that sends one byte at a time is cut off at the limit"
+          "  <-- pinned defect")
+    check(_read_body(io.BytesIO(b"abcdef"), 4, time.monotonic() + 60) == b"abcd"
+          and _read_body(io.BytesIO(b"ab"), 4, time.monotonic() + 60) == b"ab",
+          "a timed read stops at the size limit and at the end")
+
+    # ---- flags that do not fit together
+    for argv in ([base, "--walk", site], [base, "--save-baseline"],
+                 [base, "--also", "sum"], [base, "--geocode", " "],
+                 [base, "--skip", "/"], [base, "--max-seconds", "0"],
+                 [base, "--max-seconds", "nan"], ["--walk", "ftp://x/y"],
+                 ["--walk", site + "?token=x"],
+                 [base, "--out", saved, "--baseline", saved],
+                 ["--tiers", "t", "--before", "b", "--baseline", saved,
+                  "--save-baseline"]):
+        check(go(*argv)[0] == 64, "%s is a usage error"
+              % " ".join(a for a in argv if a.startswith("--")))
 
 
 # ----------------------------------------------------------------------- cli
@@ -3118,6 +3855,35 @@ def _parse(argv):
                          "is queried, and fail a layer whose description is "
                          "an error or names another layer. A map service "
                          "probed through its export always does this.")
+    ap.add_argument("--also", metavar="LIST",
+                    help="more operations to probe: count, identify, or "
+                         "both as count,identify. Identify is asked of map "
+                         "services only.")
+    ap.add_argument("--geocode", metavar="ADDRESS",
+                    help="an address that must return a candidate from each "
+                         "GeocodeServer. A locator is not probed without it.")
+    ap.add_argument("--blank", action="store_true",
+                    help="fail an overview export whose pixels are all the "
+                         "same. Do not use it on a service that draws nothing "
+                         "at its full extent.")
+    ap.add_argument("--max-seconds", dest="max_seconds", type=float,
+                    help="fail a request whose whole reply takes longer than "
+                         "this. --timeout limits one read only.")
+    ap.add_argument("--walk", metavar="SITE",
+                    help="probe every service of a services directory, such "
+                         "as https://host/arcgis/rest/services, and of each "
+                         "folder in it")
+    ap.add_argument("--skip", action="append", default=[], metavar="PATH",
+                    help="leave out a service or a layer, named by the end of "
+                         "its URL, such as Folder/Name/MapServer/3. Repeat "
+                         "it.")
+    ap.add_argument("--baseline", metavar="FILE",
+                    help="fail a service or layer that this saved file has "
+                         "and the server does not")
+    ap.add_argument("--save-baseline", dest="save_baseline",
+                    action="store_true",
+                    help="write --baseline from this run instead of comparing "
+                         "with it. Needs --apply. A failed run is not saved.")
     ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
                     help="seconds to wait for one response (default %g)"
                          % DEFAULT_TIMEOUT)
@@ -3147,7 +3913,8 @@ def _parse(argv):
                          % DEFAULT_INTERVAL)
     ap.add_argument("--out", help="path for the report CSV")
     ap.add_argument("--apply", action="store_true",
-                    help="write --out. Without this nothing is written.")
+                    help="write --out and the saved baseline. Without this "
+                         "nothing is written.")
     ap.add_argument("--self-test", dest="self_test", action="store_true",
                     help="run the offline assertions and exit")
     return ap.parse_args(argv)
@@ -3164,6 +3931,14 @@ def _layer_ids(text):
         if int(piece) not in ids:
             ids.append(int(piece))
     return ids
+
+
+def _also_list(text):
+    """'count, identify' -> ['count', 'identify']. ValueError on another word."""
+    names = [piece.strip() for piece in text.split(",")]
+    if not all(name in ("count", "identify") for name in names):
+        raise ValueError("--also takes count, identify or count,identify")
+    return names
 
 
 def _same_file(a, b):
@@ -3228,18 +4003,21 @@ def _run(argv):
     gate = bool(args.tiers or args.before)
     if gate and not (args.tiers and args.before):
         return _usage("--tiers and --before go together.")
-    if gate and args.urls:
-        return _usage("name URLs or --tiers, not both.")
-    if not gate and not args.urls:
-        return _usage("give at least one service URL, or --tiers with "
+    if bool(args.urls) + gate + bool(args.walk) > 1:
+        return _usage("name URLs, --walk or --tiers, and only one of them.")
+    if not gate and not args.urls and not args.walk:
+        return _usage("give at least one service URL, --walk, or --tiers with "
                       "--before. Use --self-test to verify the tool without "
                       "a server.")
     if args.wait and not gate:
         return _usage("--wait needs --tiers and --before.")
     if not all(math.isfinite(v) and v <= MAX_SECONDS
-               for v in (args.wait, args.interval, args.timeout)):
-        return _usage("--wait, --interval and --timeout must be numbers of "
-                      "seconds, at most %d." % MAX_SECONDS)
+               for v in (args.wait, args.interval, args.timeout,
+                         args.max_seconds or 0)):
+        return _usage("--wait, --interval, --timeout and --max-seconds must "
+                      "be numbers of seconds, at most %d." % MAX_SECONDS)
+    if args.max_seconds is not None and args.max_seconds <= 0:
+        return _usage("--max-seconds must be above zero.")
     if args.wait < 0 or args.interval <= 0 or args.timeout <= 0:
         return _usage("--wait cannot be negative, and --interval and "
                       "--timeout must be above zero.")
@@ -3248,8 +4026,18 @@ def _run(argv):
     if args.max_requests < 1 or args.min_image_bytes < 0:
         return _usage("--max-requests must be at least 1 and "
                       "--min-image-bytes cannot be negative.")
-    if args.apply and not args.out:
-        return _usage("--apply needs --out.")
+    if args.apply and not args.out and not args.save_baseline:
+        return _usage("--apply needs --out or --save-baseline.")
+    if args.save_baseline and (gate or not args.baseline):
+        return _usage("--save-baseline needs --baseline, and cannot be used "
+                      "with --tiers.")
+    if args.out and args.baseline and _same_file(args.out, args.baseline):
+        return _usage("--out %s is also the --baseline file. Name a new file."
+                      % args.out)
+    if args.geocode is not None and not args.geocode.strip():
+        return _usage("--geocode needs an address.")
+    if not all(s.strip("/ ") for s in args.skip):
+        return _usage("--skip needs the end of a service or layer URL.")
     if gate and args.out and _same_file(args.out, args.tiers):
         return _usage("--out %s is also the --tiers file. Name a new file."
                       % args.out)
@@ -3263,10 +4051,16 @@ def _run(argv):
         fraction = parse_faulty(args.faulty)
         needed = rounds_needed(fraction, args.max_miss)
         layers = _layer_ids(args.layers) if args.layers is not None else []
+        also = _also_list(args.also) if args.also is not None else []
     except ValueError as exc:
         return _usage(str(exc))
 
+    kinds = SERVICE_KINDS + ((GEOCODE_SERVER,) if args.geocode else ())
     try:
+        baseline = None
+        if args.baseline and not args.save_baseline:
+            baseline = read_baseline(args.baseline)
+        site = check_target(args.walk, token, None)[0] if args.walk else None
         if gate:
             tiers = parse_tiers(read_text(args.tiers))
             earlier = tiers_before(tiers, args.before)
@@ -3275,7 +4069,7 @@ def _run(argv):
             pairs = [(None, url) for url in args.urls]
         targets = []
         for tier, url in pairs:
-            checked, kind = check_target(url, token)
+            checked, kind = check_target(url, token, kinds)
             targets.append(Target(checked, kind, tier))
     except ValueError as exc:
         return _usage(str(exc))
@@ -3287,13 +4081,29 @@ def _run(argv):
     options = {"rounds": rounds, "needed": needed, "layers": layers,
                "bust": not args.no_bust_cache, "min_bytes": args.min_image_bytes,
                "max_requests": args.max_requests, "token": token,
-               "resources": args.layer_resources}
+               "resources": args.layer_resources, "also": also,
+               "geocode": args.geocode, "blank": args.blank,
+               "skip": args.skip, "baseline": baseline}
     context = {"rounds": rounds, "needed": needed, "fraction": fraction,
                "faulty": args.faulty.replace(" ", ""),
                "max_miss": args.max_miss, "bust": not args.no_bust_cache,
                "rounds_note": (" (set by --rounds)" if args.rounds else
                                " (the fewest that meet --max-miss)")}
-    fetch = make_fetcher(token, args.timeout)
+    fetch = make_fetcher(token, args.timeout, max_seconds=args.max_seconds)
+    missing, notes = [], []
+    if site:
+        services, missing, options["walked"] = walk(
+            site, fetch, options["bust"], token, new_run_id())
+        # A folder that could not be read hides its services, so nothing is
+        # called lost until every folder answers.
+        if baseline and not missing:
+            missing = lost_services(baseline, site, services)
+        left_out = sorted(set(k for _, k in services if k not in kinds))
+        notes.append("walk: %d service(s) listed%s" % (
+            len(services), ", kinds not probed: " + tidy(", ".join(left_out))
+            if left_out else ""))
+        targets = [Target(u, k) for u, k in services if k in kinds]
+    targets = [t for t in targets if not names_one(t.url, args.skip)]
 
     try:
         if gate:
@@ -3302,7 +4112,8 @@ def _run(argv):
                                fetch, True), args.wait,
                 args.interval, time.monotonic, time.sleep, _progress)
         else:
-            results = survey(targets, dict(options, run=new_run_id()), fetch)
+            results = missing + survey(
+                targets, dict(options, run=new_run_id()), fetch)
             code = exit_code(results)
     except ValueError as exc:
         return _usage(scrub(str(exc), token))
@@ -3316,8 +4127,24 @@ def _run(argv):
             write_report(args.out, results)
         except (IOError, OSError, csv.Error) as exc:
             failure = exc
-    for line in describe(results, context):
+    for line in notes + describe(results, context):
         print(line)
+    if args.save_baseline and args.apply and code in (0, 3):
+        try:
+            write_baseline(args.baseline, results)
+        except (IOError, OSError) as exc:
+            print(scrub("error: could not save %s: %s" % (args.baseline, exc),
+                        token), file=sys.stderr)
+            return 2
+    if args.save_baseline:
+        print("\nbaseline: " + (
+            "%s was not saved, because this run did not pass." % args.baseline
+            if code not in (0, 3) else
+            "check only, %s was not saved. Re-run with --apply." % args.baseline
+            if not args.apply else
+            "saved %d service(s) and %d layer(s) to %s." % (
+                len(results), sum(len(r.layers) for r in results),
+                args.baseline)))
     if gate:
         print(_gate_line(args.before, 2 if failure else code))
     if failure:

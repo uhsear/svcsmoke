@@ -104,10 +104,10 @@ PASS  a token written with JSON escapes inside a body that is cut off is removed
 ...
 PASS  importing the module prints nothing and exposes the core
 --------------------------------------------------------------------
-335 assertions, 0 failed
+426 assertions, 0 failed
 ```
 
-The full run prints all 335 assertions. Each `...` line above is where this block is cut.
+The full run prints all 426 assertions. Each `...` line above is where this block is cut.
 
 ## What already exists
 
@@ -166,7 +166,7 @@ git clone https://github.com/uhsear/svcsmoke.git
 
 The self-test starts small HTTP servers on `127.0.0.1` and sends them requests. It needs no
 network and no credentials. It takes about 10 seconds on Windows (Python 3.13) and 3 seconds on
-Linux (Python 3.12), because a few cases wait on a timeout. Those times depend on the machine. It prints the same 335
+Linux (Python 3.12), because a few cases wait on a timeout. Those times depend on the machine. It prints the same 426
 assertions on Windows (Python 3.13.2), on Python 3.9.25 and on Ubuntu (Python 3.12.3). All three
 outputs are identical line for line, apart from the line endings.
 `coverage run --branch svcsmoke.py --self-test` reports 100 percent of lines and branches.
@@ -185,19 +185,29 @@ python svcsmoke.py URL --faulty 2/8 --max-miss 0.01
 python svcsmoke.py URL --rounds 8
 python svcsmoke.py URL --layers 0,3
 python svcsmoke.py URL --layer-resources
+python svcsmoke.py URL --also count,identify --blank --max-seconds 10
 python svcsmoke.py URL --out report.csv --apply
+python svcsmoke.py --walk https://gis.example.com/arcgis/rest/services --baseline site.json
 python svcsmoke.py --tiers tiers.txt --before app --wait 600
 ```
 
 | Flag | Default | What it does |
 |---|---|---|
-| `URL` | none | A service URL. Give one per machine. Required unless `--self-test` or `--tiers`. |
+| `URL` | none | A service URL. Give one per machine. Required unless `--self-test`, `--walk` or `--tiers`. |
 | `--faulty` | `1/4` | The smallest share of instances with a fault that you want to catch, as K/M. `2/8` is the same share. |
 | `--max-miss` | `0.01` | The largest chance that a run passes when that share is faulty. |
 | `--rounds` | the fewest that meet `--max-miss` | Rounds per probe. A clean run with fewer rounds ends in UNDERSAMPLED. |
 | `--layers` | every layer that is not a group | Comma-separated layer ids to query. Use it to leave out a layer that is meant to be empty. An ImageServer ignores it. On a map service probed through its export it picks the layer resources that are read. An empty value is a usage error. |
 | `--layer-resources` | off | Also read each layer's own description before it is queried, and fail a layer whose description is an error, a page, or names another layer. A map service that cannot be queried always does this. |
-| `--timeout` | `30` | Seconds to wait for one response. At most 86400. |
+| `--also` | off | More operations to probe: `count`, `identify` or `count,identify`. Identify is asked of map services only. |
+| `--geocode` | off | An address that must return a candidate from each `GeocodeServer`. Without it a locator URL is refused. |
+| `--blank` | off | Fail an overview export whose pixels are all the same. |
+| `--max-seconds` | no limit | Fail a request whose whole reply takes longer than this. At most 86400. |
+| `--walk` | off | Probe every service in a services directory and in each of its folders. |
+| `--skip` | none | Leave out a service or a layer, named by the end of its URL. Repeat it. |
+| `--baseline` | off | Fail a service or a layer that this saved file has and the server does not. |
+| `--save-baseline` | off | Write `--baseline` from this run and compare nothing. Needs `--apply`. |
+| `--timeout` | `30` | Seconds to wait for one read of a response. At most 86400. |
 | `--min-image-bytes` | `1000` | An ImageServer export smaller than this counts as blank. A map export is not held to it. A guess; see Limits. |
 | `--no-bust-cache` | busting on | Do not add a different throwaway parameter to each round. With it a PASS says that no cache was ruled out. |
 | `--max-requests` | `2000` | Refuse a plan larger than this, before sending any sample. |
@@ -206,7 +216,7 @@ python svcsmoke.py --tiers tiers.txt --before app --wait 600
 | `--wait` | `0` | Poll the gate for up to this many seconds. At most 86400. |
 | `--interval` | `10` | Seconds between polls. At most 86400. |
 | `--out` | off | Path for the report CSV. Needs `--apply` to be written. |
-| `--apply` | off | Write `--out`. Without it the tool writes nothing. `--self-test` is the one exception (see Limits). |
+| `--apply` | off | Write `--out` and the saved baseline. Without it the tool writes nothing. `--self-test` is the one exception (see Limits). |
 | `--self-test` | off | Run the assertions and exit. Other flags are ignored. |
 
 The token, when a service needs one, comes from the environment variable `SVCSMOKE_TOKEN`. There
@@ -220,10 +230,13 @@ with exit 64 instead of being read as `--apply`, `--ou` is refused instead of `-
 $ python svcsmoke.py http://127.0.0.1:8809/arcgis/rest/services/Healthy/MapServer --ap
 usage: svcsmoke.py [-h] [--faulty FAULTY] [--max-miss MAX_MISS]
                    [--rounds ROUNDS] [--layers LAYERS] [--layer-resources]
-                   [--timeout TIMEOUT] [--min-image-bytes MIN_IMAGE_BYTES]
-                   [--no-bust-cache] [--max-requests MAX_REQUESTS]
-                   [--tiers TIERS] [--before BEFORE] [--wait WAIT]
-                   [--interval INTERVAL] [--out OUT] [--apply] [--self-test]
+                   [--also LIST] [--geocode ADDRESS] [--blank]
+                   [--max-seconds MAX_SECONDS] [--walk SITE] [--skip PATH]
+                   [--baseline FILE] [--save-baseline] [--timeout TIMEOUT]
+                   [--min-image-bytes MIN_IMAGE_BYTES] [--no-bust-cache]
+                   [--max-requests MAX_REQUESTS] [--tiers TIERS]
+                   [--before BEFORE] [--wait WAIT] [--interval INTERVAL]
+                   [--out OUT] [--apply] [--self-test]
                    [URL ...]
 svcsmoke.py: error: unrecognized arguments: --ap (0 value(s) not shown)
 $ echo $?
@@ -316,7 +329,7 @@ sampling: 17 round(s) miss a fault on 1/4 of the instances with probability 0.00
 1. FAIL         http://127.0.0.1:8803/arcgis/rest/services/Pool/MapServer  2 probe(s), 35 request(s)
      layer 1: 2 of 17 failed (11.8%): SERVER_ERROR x2. First: error property: Unable to complete operation. (code 500) (HTTP 200, recorded only)
 
-VERDICT: FAILED. 1 target(s) returned no feature, no image or an invalid layer on at least one request. They are not healthy, whatever their state says.
+VERDICT: FAILED. 1 target(s) returned no feature, no image or an invalid layer on at least one request, or lost a layer. They are not healthy, whatever their state says.
 $ echo $?
 1
 ```
@@ -335,7 +348,8 @@ A probe passes only when the response holds the thing the service exists to retu
 [Query (Feature Service/Layer)][queryfeature]). The body must be a JSON object with no `error`
 property and a `features` array that holds at least one feature. A count alone does not pass,
 because a count says a table has rows and not that a feature reads. A layer that is empty on
-purpose fails; leave it out with `--layers`.
+purpose fails; leave it out with `--layers` or `--skip`. Add `--also count` to fail a layer whose
+count fails while its features read.
 
 Esri says `resultRecordCount` "only applies if `supportsPagination` is `true`". I infer that a
 layer without pagination ignores it and returns up to its `maxRecordCount` features for each
@@ -398,7 +412,7 @@ sampling: 17 round(s) miss a fault on 1/4 of the instances with probability 0.00
      view overview: 6 of 17 failed (35.3%): NOT_IMAGE x6. First: content type 'text/html', page titled 'Service Error' (HTTP 200, recorded only)
      view detail: 5 of 17 failed (29.4%): NOT_IMAGE x5. First: content type 'text/html', page titled 'Service Error' (HTTP 200, recorded only)
 
-VERDICT: FAILED. 1 target(s) returned no feature, no image or an invalid layer on at least one request. They are not healthy, whatever their state says.
+VERDICT: FAILED. 1 target(s) returned no feature, no image or an invalid layer on at least one request, or lost a layer. They are not healthy, whatever their state says.
 $ echo $?
 1
 ```
@@ -441,7 +455,7 @@ sampling: 17 round(s) miss a fault on 1/4 of the instances with probability 0.00
 1. FAIL         http://127.0.0.1:8830/arcgis/rest/services/Drawfault/MapServer  4 probe(s), 69 request(s)
      layer 1 resource: 4 of 17 failed (23.5%): SERVER_ERROR x4. First: error property: Unable to complete operation. (code 500) (HTTP 200, recorded only)
 
-VERDICT: FAILED. 1 target(s) returned no feature, no image or an invalid layer on at least one request. They are not healthy, whatever their state says.
+VERDICT: FAILED. 1 target(s) returned no feature, no image or an invalid layer on at least one request, or lost a layer. They are not healthy, whatever their state says.
 $ echo $?
 1
 ```
@@ -459,7 +473,7 @@ sampling: 17 round(s) miss a fault on 1/4 of the instances with probability 0.00
      layer 1 resource: 5 of 17 failed (29.4%): SERVER_ERROR x5. First: error property: Unable to complete operation. (code 500) (HTTP 200, recorded only)
      layer 1: 6 of 17 failed (35.3%): SERVER_ERROR x6. First: error property: Unable to complete operation. (code 500) (HTTP 200, recorded only)
 
-VERDICT: FAILED. 1 target(s) returned no feature, no image or an invalid layer on at least one request. They are not healthy, whatever their state says.
+VERDICT: FAILED. 1 target(s) returned no feature, no image or an invalid layer on at least one request, or lost a layer. They are not healthy, whatever their state says.
 $ echo $?
 1
 ```
@@ -502,7 +516,7 @@ sampling: 17 round(s) miss a fault on 1/4 of the instances with probability 0.00
      view overview: 7 of 17 failed (41.2%): NOT_IMAGE x7. First: content type 'text/html', page titled 'Service Error' (HTTP 200, recorded only)
      view detail: 4 of 17 failed (23.5%): NOT_IMAGE x4. First: content type 'text/html', page titled 'Service Error' (HTTP 200, recorded only)
 
-VERDICT: FAILED. 1 target(s) returned no feature, no image or an invalid layer on at least one request. They are not healthy, whatever their state says.
+VERDICT: FAILED. 1 target(s) returned no feature, no image or an invalid layer on at least one request, or lost a layer. They are not healthy, whatever their state says.
 $ echo $?
 1
 ```
@@ -526,10 +540,67 @@ sampling: 1 round(s) miss a fault on 1/4 of the instances with probability 0.750
 1. FAIL         http://127.0.0.1:1/arcgis/rest/services/Gone/MapServer  0 probe(s), 1 request(s)
      root: TRANSPORT, no response: ConnectionRefusedError (errno 10061)
 
-VERDICT: FAILED. 1 target(s) returned no feature, no image or an invalid layer on at least one request. They are not healthy, whatever their state says.
+VERDICT: FAILED. 1 target(s) returned no feature, no image or an invalid layer on at least one request, or lost a layer. They are not healthy, whatever their state says.
 $ echo $?
 1
 ```
+
+## Lost layers and whole sites
+
+A service that lost a layer passes every probe, because the layers that are left all answer. So
+save what the site has while it is healthy, and compare every later run with it:
+
+```
+$ python svcsmoke.py --walk http://127.0.0.1:8873/rest/services --baseline site.json --save-baseline --apply
+walk: 3 service(s) listed
+...
+baseline: saved 3 service(s) and 6 layer(s) to site.json.
+```
+
+The same site with one layer fewer in two services:
+
+```
+$ python svcsmoke.py --walk http://127.0.0.1:8873/rest/services --baseline site.json
+walk: 3 service(s) listed
+svcsmoke: 3 target(s), 17 round(s) per probe (the fewest that meet --max-miss)
+sampling: 17 round(s) miss a fault on 1/4 of the instances with probability 0.0075 (limit 0.0100), if each request lands on a random instance
+1. FAIL         http://127.0.0.1:8873/rest/services/Parcels/FeatureServer  2 probe(s), 51 request(s)
+     root: LOST, 1 of 3 saved layer(s): layer 2 'Parcels Layer 2' is gone
+2. FAIL         http://127.0.0.1:8873/rest/services/Basemap/MapServer  2 probe(s), 51 request(s)
+     root: LOST, 1 of 3 saved layer(s): layer 2 'Basemap Layer 2' is gone
+3. PASS         http://127.0.0.1:8873/rest/services/Elevation/ImageServer  2 probe(s), 51 request(s)
+```
+
+- The baseline holds the id and name of every layer and table in the service root. A layer fails
+  when its id is gone, or when its id now carries another name.
+- The root is compared again in each round, so a layer that only some instances lack is caught.
+- With `--walk`, a saved service that the site no longer lists fails too. A folder that cannot be
+  read fails the run, and its services are not reported as lost.
+- A service that the baseline does not name fails with `NO_BASELINE`. After you publish or remove
+  something on purpose, save the baseline again.
+- A run that failed, or that probed nothing in one service, is not saved. `--save-baseline`
+  replaces the whole file with the services of that run.
+
+`--walk` probes map, feature and image services, and locators when you give `--geocode`. It prints
+the kinds that it left out. One layer that is empty on purpose fails the whole walk, so name it
+with `--skip`, such as `--skip Water/Mains/MapServer/3`. A large site needs a higher
+`--max-requests`.
+
+## Count, identify, geocode, blank and slow
+
+- **`--also count`** asks each queried layer for `returnCountOnly`. A count of zero fails.
+- **`--also identify`** sends one identify request to each map service, at the centre of its
+  extent. An error or a reply with no `results` array fails. An empty array passes, because a
+  healthy map can have nothing at that point.
+- **`--geocode "1 Main St"`** sends the address to `findAddressCandidates`, in the field that the
+  locator names as `singleLineAddressField`. No candidate fails.
+- **`--blank`** decodes the overview export and fails it when every pixel is the same or fully
+  transparent. It is off by default because a map whose layers draw only at a close scale is
+  blank at its full extent. The detail view is not held to it.
+- **`--max-seconds`** fails a reply that takes longer in total, headers and body.
+
+When a map service gives nothing to ask an operation of, the report says `NOT PROBED` and names
+the operation. That line does not change the exit code.
 
 ## The token
 
@@ -547,7 +618,7 @@ sampling: 17 round(s) miss a fault on 1/4 of the instances with probability 0.00
 1. FAIL         http://127.0.0.1:8806/arcgis/rest/services/Secure/MapServer  0 probe(s), 1 request(s)
      root: SERVER_ERROR, error property: Token Required (code 499) (HTTP 200, recorded only)
 
-VERDICT: FAILED. 1 target(s) returned no feature, no image or an invalid layer on at least one request. They are not healthy, whatever their state says.
+VERDICT: FAILED. 1 target(s) returned no feature, no image or an invalid layer on at least one request, or lost a layer. They are not healthy, whatever their state says.
 $ echo $?
 1
 ```
@@ -650,7 +721,7 @@ sampling: 17 round(s) miss a fault on 1/4 of the instances with probability 0.00
 2. FAIL         [app] http://127.0.0.1:8808/arcgis/rest/services/Pool/MapServer  2 probe(s), 9 request(s)
      layer 1: 1 of 4 failed (25.0%): SERVER_ERROR x1. First: error property: Unable to complete operation. (code 500) (HTTP 200, recorded only)
 
-VERDICT: FAILED. 1 target(s) returned no feature, no image or an invalid layer on at least one request. They are not healthy, whatever their state says.
+VERDICT: FAILED. 1 target(s) returned no feature, no image or an invalid layer on at least one request, or lost a layer. They are not healthy, whatever their state says.
 GATE: CLOSED. Do not restart 'web' yet; the tiers before it are not proven healthy.
 $ echo $?
 1
@@ -938,7 +1009,7 @@ sampling: 17 round(s) miss a fault on 1/4 of the instances with probability 0.00
      view overview: 17 of 17 failed (100.0%): NOT_IMAGE x17. First: content type 'application/json; charset=utf-8', body starts '{"error": {"code": 500, "message": "Unable to complete o... (HTTP 200, recorded only)
      view detail: 17 of 17 failed (100.0%): NOT_IMAGE x17. First: content type 'application/json; charset=utf-8', body starts '{"error": {"code": 500, "message": "Unable to complete o... (HTTP 200, recorded only)
 
-VERDICT: FAILED. 1 target(s) returned no feature, no image or an invalid layer on at least one request. They are not healthy, whatever their state says.
+VERDICT: FAILED. 1 target(s) returned no feature, no image or an invalid layer on at least one request, or lost a layer. They are not healthy, whatever their state says.
 $ echo $?
 1
 ```
@@ -951,7 +1022,8 @@ $ echo $?
 - **It cannot address an instance.** It samples a URL. The miss probability rests on the
   assumption stated under "How many rounds". One URL per machine is the tool's idea of an
   "instance" to sample.
-- **A count fault is not seen.** The probe asks for a feature, not a count. restfake
+- **A count fault is not seen without `--also count`.** The default probe asks for a feature, not a
+  count. restfake
   `--count-fault 1` makes layer 1 fail `returnCountOnly` while its features still read. The tool
   passes that service, and a client that calls `returnCountOnly` still fails on it. The evidence
   follows the list.
@@ -962,8 +1034,8 @@ $ echo $?
   about 700 bytes, so an empty detail view of a healthy image service fails under the default.
   Measure an export of your own imagery, and lower `--min-image-bytes` if a real tile is smaller.
   A map export has no minimum, because a sparse view of a healthy map service draws exactly such
-  an image, so a map service that draws blank passes its export probes. The tool does not decode
-  an image. A blank PNG of at least the minimum passes. So does an image with a valid header and
+  an image, so a map service that draws blank passes its export probes. Without `--blank` the tool
+  does not decode an image. A blank PNG of at least the minimum passes. So does an image with a valid header and
   truncated pixel data, when the server sends no `Content-Length` to compare with. A solid-colour
   400 by 400 JPEG is about 3 KB, and a solid opaque white PNG of that size is about 1.4 KB
   (measured with Pillow 12.3.0), so a blank opaque export passes the byte minimum. Only a
@@ -971,6 +1043,17 @@ $ echo $?
 - **Timeouts.** `--timeout` goes to the socket, so it is a limit on each blocking operation and
   not on the whole response ([urllib.request][urllib]). A server that sends one byte every few
   seconds can outlast it, so a trickling server can hold the run open.
+  `--max-seconds` ends the reply when its body trickles. It cannot interrupt headers that trickle,
+  so such a reply fails only after they arrive.
+- **`--blank` reads PNG only.** It asks for `format=png`. An interlaced or damaged image, or
+  another format, fails as `NOT_IMAGE` because it cannot be judged. The decoder agreed with Pillow
+  on 360 generated images in six colour modes. That comparison is not in the self-test.
+- **Identify, geocode and folders ran against the stub only.** restfake serves no folder, no
+  locator and no identify. The count probe, the walk of a site root and the baseline also ran
+  against restfake.
+- **The baseline compares URLs as text.** A site saved under one host name does not match the same
+  site under another name. It holds layer names and service URLs, so keep it out of a public
+  repository.
 - **TLS.** The default certificate checks apply, and no flag turns them off. A failed handshake
   is a `TRANSPORT` failure. A private certificate authority is a matter of Python's and
   OpenSSL's own configuration, and I did not test one.
@@ -990,7 +1073,8 @@ $ echo $?
 - **The URL form.** The URL must end in `MapServer`, `FeatureServer` or `ImageServer` with exactly
   that capitalisation, so a layer URL or a lowercase kind is a usage error and nothing is probed.
 - **A group layer** is not probed itself, only its sub-layers.
-- **Stand-alone tables** in the root `tables` array are never probed. A service that holds only
+- **Stand-alone tables** in the root `tables` array are never probed, although a baseline reports a
+  table that is gone. A service that holds only
   tables ends as NOTHING with exit 4. A table that fails to load is not seen.
 - **Layer types.** Esri's page shows only `Feature Layer` as a root layer `type`. Any other string
   value is read by description and never queried, and I did not check what a live server lists
